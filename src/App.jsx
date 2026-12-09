@@ -740,6 +740,37 @@ export default function App() {
     showToast('Cleared other tracks from queue');
   };
 
+  const openPodcastFeedFromEpisode = (ep, e) => {
+    if (e) e.stopPropagation();
+    const matchedSub = subscriptions.find(
+      s =>
+        (ep.feedUrl && s.feedUrl && s.feedUrl.toLowerCase() === ep.feedUrl.toLowerCase()) ||
+        (ep.podcast && s.title && s.title.toLowerCase() === ep.podcast.toLowerCase())
+    );
+    if (matchedSub) {
+      setActiveTab('subscribed');
+      openPodcastShowView(matchedSub, false);
+      return;
+    }
+    if (ep.feedUrl) {
+      const fallbackSub = {
+        id: `ep-feed-${Date.now()}`,
+        title: ep.podcast || 'Subscribed Podcast',
+        author: 'RSS Feed',
+        feedUrl: ep.feedUrl,
+        artwork: ep.artwork || DEFAULT_ARTWORK,
+        episodeCount: 0,
+        addedAt: new Date().toISOString()
+      };
+      setActiveTab('subscribed');
+      openPodcastShowView(fallbackSub, false);
+      return;
+    }
+    setSearchQuery(ep.podcast || '');
+    setActiveTab('discover');
+    showToast(`No RSS feed linked to "${ep.podcast}" yet — opened Search Shows.`);
+  };
+
   const handleToggleOfflineDownload = async (ep, e) => {
     if (e) e.stopPropagation();
     if (offlineIds.includes(ep.id)) {
@@ -1166,7 +1197,7 @@ ${outlinesXml}
     setScanStage('Canceling scan...');
   };
 
-  // TWO-STAGE AD SCANNER: Stage 1 Candidate & DAI Pass -> Stage 2 Silence Snapping + Boundary Padding
+  // OVERLAPPING WINDOWS + TRANSITION-PAIR DETECTION + SILENCE SNAPPING + PADDING
   const runAiAdScan = async () => {
     cancelScanRef.current = false;
     setIsScanning(true);
@@ -1188,13 +1219,13 @@ ${outlinesXml}
         return true;
       }
       const span = (Number(item?.endTime) || 0) - (Number(item?.startTime) || 0);
-      if (span > epDur * 0.8) return true;
+      if (span > epDur * 0.65 || span < 6) return true;
       return false;
     };
 
     try {
       if (!apiKey.trim()) {
-        setAudioError('Add a Gemini API key in Settings to run two-stage ad detection. You can also add custom start/end seconds manually below.');
+        setAudioError('Add a Gemini API key in Settings to run ad detection. You can also add custom start/end seconds manually below.');
         setEpisodes(prev => prev.map(ep => ep.id === currentEp.id ? { ...ep, scanned: true, ads: ep.ads || [] } : ep));
         return;
       }
@@ -1228,8 +1259,7 @@ ${outlinesXml}
         return { ok: false, error: lastErrMsg };
       };
 
-      // ~6.2 MB per window (~8.3 MB base64, well below inline limits) for fewer passes on long shows
-      const windowBytes = 6200000;
+      const windowBytes = 6000000;
       const offlineBlob = await getEpisodeBlob(currentEp.id).catch(() => null);
       let fullOfflineBuf = null;
       let totalFileBytes = null;
@@ -1244,9 +1274,13 @@ ${outlinesXml}
       }
 
       const bytesPerSec = totalFileBytes && epDur > 0 ? totalFileBytes / epDur : 16000;
+      const overlapSec = 25;
+      const overlapBytes = Math.min(Math.round(windowBytes * 0.25), Math.max(250000, Math.round(overlapSec * bytesPerSec)));
+      const stepBytes = Math.max(1000000, windowBytes - overlapBytes);
+
       const estimatedTotalWindows = totalFileBytes
-        ? Math.max(1, Math.ceil(totalFileBytes / windowBytes))
-        : Math.max(1, Math.ceil((epDur * bytesPerSec) / windowBytes));
+        ? Math.max(1, Math.ceil(Math.max(0, totalFileBytes - overlapBytes) / stepBytes))
+        : Math.max(1, Math.ceil((epDur * bytesPerSec) / stepBytes));
 
       const candidateAds = [];
       const windowBuffersBySec = [];
@@ -1256,15 +1290,15 @@ ${outlinesXml}
       let anyAudioScanned = false;
       let failedWindowsCount = 0;
 
-      // STAGE 1: Triage & DAI / Ad Detection across windows
-      while (!hitEndOfFile && windowIndex < 24 && !cancelScanRef.current) {
+      // STAGE 1: Overlapping window scan with transition-pair cues
+      while (!hitEndOfFile && windowIndex < 28 && !cancelScanRef.current) {
         windowIndex++;
         const endByte = startByte + windowBytes - 1;
         const winStartSec = Math.round(startByte / bytesPerSec);
         const winEndSec = Math.min(Math.round(epDur), Math.round(endByte / bytesPerSec));
 
         setScanStage(
-          `Stage 1/2 Triage (${windowIndex}/${estimatedTotalWindows}): ${formatTime(winStartSec)} - ${formatTime(winEndSec)}...`
+          `Stage 1/2 Scan (${windowIndex}/${estimatedTotalWindows}): ${formatTime(winStartSec)} - ${formatTime(winEndSec)}...`
         );
 
         let chunkBuf = null;
@@ -1285,7 +1319,7 @@ ${outlinesXml}
               totalFileBytes = rangeRes.totalBytes;
               if (endByte + 1 >= rangeRes.totalBytes) hitEndOfFile = true;
             }
-            if (chunkBuf.byteLength < windowBytes * 0.65) {
+            if (chunkBuf.byteLength < windowBytes * 0.55) {
               hitEndOfFile = true;
             }
           } else {
@@ -1305,17 +1339,16 @@ ${outlinesXml}
         windowBuffersBySec.push({ winStartSec, winEndSec, chunkBuf });
         const chunkBase64 = arrayBufferToBase64(chunkBuf);
 
-        const promptText = `You are a two-stage podcast ad and Dynamic Ad Insertion (DAI) triage detector.
+        const promptText = `You are a precision podcast ad and Dynamic Ad Insertion (DAI) boundary detector.
 Episode Title: "${currentEp.title}"
 Full Episode Duration: ${Math.round(epDur)} seconds
 Show Notes: "${(currentEp.rawNotes || 'None provided').slice(0, 1000)}"
 
-Attached audio covers approximately ${winStartSec}s to ${winEndSec}s of the episode (starts at ~${winStartSec}s).
-Detect candidate sponsor reads and dynamically inserted/stitched ads by looking for:
-- Sudden loudness/compression shifts, room-tone drops, or music-bed transitions
-- Abrupt acoustic/vocal splice boundaries around pre-roll, mid-roll, or late-roll breaks
-- Promo codes, sponsor names/URLs, or commercial call-to-action phrasing
-Do NOT return items if no ads or ad breaks are present in this window.
+Attached audio covers approximately ${winStartSec}s to ${winEndSec}s of the episode (starts at ~${winStartSec}s, overlapping adjacent windows by ~${overlapSec}s so edge breaks are captured cleanly).
+For each ad or sponsor read in this window, pinpoint BOTH the entry transition (where the ad/sponsor begins) and the exit transition (where the ad ends and the show resumes), using cues like:
+- Loudness/compression jumps, room-tone shifts, or music-bed changes at entry and exit
+- Ad stingers/jingles, promo codes, sponsor URLs, or call-to-action phrasing
+Do NOT return items if no ads are present in this window.
 Convert clip-relative times to full-episode seconds by adding ~${winStartSec}s (range 0 to ${Math.round(epDur)}).
 Return ONLY a valid JSON array:
 [
@@ -1325,7 +1358,7 @@ Return ONLY a valid JSON array:
     "sponsor": "<string>",
     "category": "<Pre-Roll | Mid-Roll | Late-Roll | DAI Stitch | Sponsor Read>",
     "confidence": <number 0.5 to 0.99>,
-    "reason": "<brief transition or ad cue>"
+    "reason": "<entry & exit transition cue>"
   }
 ]`;
 
@@ -1354,14 +1387,14 @@ Return ONLY a valid JSON array:
                 if (isNegativeReport(item)) continue;
                 const rawStart = Math.max(0, Math.round(Number(item.startTime) || 0));
                 const rawEnd = Math.min(Math.round(epDur), Math.round(Number(item.endTime) || 0));
-                if (rawEnd <= rawStart || (rawEnd - rawStart) < 5) continue;
+                if (rawEnd <= rawStart || (rawEnd - rawStart) < 6) continue;
 
                 candidateAds.push({
-                  id: `gemini-2stage-${Date.now()}-${windowIndex}-${i}`,
+                  id: `gemini-v612-${Date.now()}-${windowIndex}-${i}`,
                   startTime: rawStart,
                   endTime: rawEnd,
                   sponsor: item.sponsor || 'Sponsor Read',
-                  category: item.category || 'DAI / Two-Stage AI',
+                  category: item.category || 'DAI / Overlap Scan',
                   confidence: Number(item.confidence) || 0.9,
                   reason: item.reason || `Detected in ${formatTime(winStartSec)}-${formatTime(winEndSec)}`,
                   whitelisted: false
@@ -1371,8 +1404,9 @@ Return ONLY a valid JSON array:
           }
         }
 
-        startByte += windowBytes;
-        if (!hitEndOfFile && !cancelScanRef.current) {
+        if (hitEndOfFile) break;
+        startByte += stepBytes;
+        if (!cancelScanRef.current) {
           await new Promise((res) => setTimeout(res, 550));
         }
       }
@@ -1382,13 +1416,15 @@ Return ONLY a valid JSON array:
         return;
       }
 
-      // STAGE 2: Silence snapping + safety boundary padding + deduplication
-      setScanStage(`Stage 2/2: Refining ${candidateAds.length} boundary pair(s) with silence snapping...`);
+      // STAGE 2: Silence snapping + safety boundary padding + overlap/duplicate merging
+      setScanStage(`Stage 2/2: Refining ${candidateAds.length} candidate break(s) & merging overlaps...`);
       const refinedAds = [...preservedManualAds];
 
       for (const cand of candidateAds) {
         if (cancelScanRef.current) break;
         const matchingWin = windowBuffersBySec.find(
+          w => cand.startTime >= w.winStartSec - 2 && cand.endTime <= w.winEndSec + 2
+        ) || windowBuffersBySec.find(
           w => cand.startTime >= w.winStartSec - 5 && cand.startTime <= w.winEndSec + 5
         ) || windowBuffersBySec[0];
 
@@ -1403,7 +1439,7 @@ Return ONLY a valid JSON array:
         const paddedStart = Math.max(0, Math.round((snappedStart + boundaryPaddingSec) * 10) / 10);
         const paddedEnd = Math.min(Math.round(epDur), Math.max(paddedStart + 1, Math.round((snappedEnd - boundaryPaddingSec) * 10) / 10));
 
-        if (paddedEnd > paddedStart && (paddedEnd - paddedStart) >= 4) {
+        if (paddedEnd > paddedStart && (paddedEnd - paddedStart) >= 5) {
           refinedAds.push({
             ...cand,
             startTime: paddedStart,
@@ -1416,11 +1452,13 @@ Return ONLY a valid JSON array:
       const mergedAds = [];
       for (const ad of sorted) {
         const prev = mergedAds[mergedAds.length - 1];
-        if (prev && Math.abs(ad.startTime - prev.startTime) <= 7 && Math.abs(ad.endTime - prev.endTime) <= 7) {
+        const overlapsOrNear = prev && (ad.startTime <= prev.endTime + 8);
+        if (overlapsOrNear) {
           prev.startTime = Math.min(prev.startTime, ad.startTime);
           prev.endTime = Math.max(prev.endTime, ad.endTime);
+          if (ad.category === 'User Flagged') prev.category = 'User Flagged';
         } else {
-          mergedAds.push(ad);
+          mergedAds.push({ ...ad });
         }
       }
 
@@ -1432,12 +1470,12 @@ Return ONLY a valid JSON array:
       if (!anyAudioScanned) {
         showToast('Could not read audio stream (try Download Offline first)');
       } else if (mergedAds.length > 0) {
-        showToast(`Two-stage scan complete: ${mergedAds.length} ad segment${mergedAds.length > 1 ? 's' : ''} ready`);
+        showToast(`Scan complete (${windowIndex} windows): ${mergedAds.length} ad break${mergedAds.length > 1 ? 's' : ''} ready`);
       } else {
-        showToast(`Two-stage scan complete (${windowIndex} window${windowIndex === 1 ? '' : 's'} checked): 0 ads flagged`);
+        showToast(`Scan complete (${windowIndex} window${windowIndex === 1 ? '' : 's'} checked): 0 ads flagged`);
       }
     } catch (_) {
-      setAudioError('Two-stage scan interrupted. Your existing markers and manual ranges were kept.');
+      setAudioError('Ad scan interrupted. Your existing markers and manual ranges were kept.');
     } finally {
       cancelScanRef.current = false;
       setIsScanning(false);
@@ -1508,10 +1546,10 @@ Return ONLY a valid JSON array:
             <h1 className="font-bold text-base tracking-tight flex items-center gap-2">
               SkipCast
               <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                v6.11 Two-Stage DAI
+                v6.12 Overlap & Feed Link
               </span>
             </h1>
-            <p className="text-xs text-slate-400">Two-Stage DAI Scan, Silence Snapping & Speed Control</p>
+            <p className="text-xs text-slate-400">Overlapping DAI Scan, Silence Snapping & Speed Control</p>
           </div>
         </div>
 
@@ -1633,7 +1671,7 @@ Return ONLY a valid JSON array:
                 <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 space-y-2.5">
                   <span className="text-xs text-amber-200 font-medium flex items-center gap-1.5">
                     <AlertTriangle className="w-4 h-4 text-amber-400" />
-                    Two-stage scan detects DAI stitches & refines boundaries ({formatTime(duration)})
+                    Overlapping full-episode scan detects DAI stitches & refines boundaries ({formatTime(duration)})
                   </span>
                   <div className="flex items-center gap-2">
                     <button
@@ -1649,7 +1687,7 @@ Return ONLY a valid JSON array:
                       ) : (
                         <>
                           <Sparkles className="w-4 h-4" />
-                          Run Two-Stage Ad Scan
+                          Run Overlapping Ad Scan
                         </>
                       )}
                     </button>
@@ -2057,7 +2095,7 @@ Return ONLY a valid JSON array:
               <div>
                 <h3 className="text-sm font-bold text-white">Playback Queue ({episodes.length})</h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Tracks play in order from top to bottom • {offlineIds.length} downloaded offline
+                  Tap podcast name to open its feed • {offlineIds.length} downloaded offline
                 </p>
               </div>
               {episodes.length > 1 && (
@@ -2097,8 +2135,16 @@ Return ONLY a valid JSON array:
                       className="w-11 h-11 rounded-lg object-cover shrink-0"
                     />
                     <div className="min-w-0">
-                      <div className="text-xs text-emerald-400 font-medium truncate">
-                        {isActive ? `Playing Now • ${ep.podcast}` : ep.podcast}
+                      <div className="text-xs text-emerald-400 font-medium flex items-center gap-1.5 min-w-0">
+                        {isActive && <span className="shrink-0">Playing Now •</span>}
+                        <button
+                          type="button"
+                          onClick={(e) => openPodcastFeedFromEpisode(ep, e)}
+                          className="truncate underline decoration-emerald-500/40 hover:decoration-emerald-300 hover:text-emerald-300 text-left"
+                          title="Open podcast feed"
+                        >
+                          {ep.podcast}
+                        </button>
                       </div>
                       <div className="text-sm font-semibold text-white truncate">{ep.title}</div>
                       <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-2">
@@ -2270,7 +2316,7 @@ Return ONLY a valid JSON array:
 
             <div>
               <label className="block text-xs text-slate-400 mb-1">
-                Gemini API Key (Used for Two-Stage DAI & Ad Analysis)
+                Gemini API Key (Used for Overlapping DAI & Ad Analysis)
               </label>
               <input
                 type="password"
